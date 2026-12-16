@@ -14,7 +14,7 @@ from .group_views import (
     UserGroupListAPIView,
     UserRemoveGroupAPIView,
 )
-from .order_views import (
+from apps.order.staff_views import (
     DashboardOrderDetailAPIView,
     DashboardOrderListAPIView,
     DashboardOrderStatusUpdateAPIView,

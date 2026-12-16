@@ -1,17 +1,18 @@
 import logging
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
-from django.core.exceptions import ValidationError
 from django.shortcuts import get_object_or_404
+from django.db.models import Sum, Value
+from django.db.models.functions import Coalesce, NullIf
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.cart.models import Cart
-from apps.core.validators import MAX_REVIEW_MEDIA_FILES, validate_media_file
+from apps.core.throttling import ResilientScopedRateThrottle
 from apps.order.models import Order
 from apps.products.models import Product
-from apps.review.models import ReviewMedia, ReviewPost
+from apps.review.models import ReviewPost
 from .models import FavoriteProduct, Profile
 from .serializers import (
     FavoriteProductSerializer,
@@ -36,6 +37,8 @@ def merge_guest_cart_to_user(session_key, user):
 class LoginAPIView(APIView):
     """Authenticate user, establish session, and merge guest cart."""
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [ResilientScopedRateThrottle]
+    throttle_scope = 'login'
 
     def post(self, request):
         serializer = LoginSerializer(data=request.data)
@@ -64,6 +67,8 @@ class RegisterAPIView(generics.CreateAPIView):
     """Register a new customer account, create profile, and merge guest cart."""
     serializer_class = RegisterSerializer
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [ResilientScopedRateThrottle]
+    throttle_scope = 'register'
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -111,16 +116,15 @@ class ProfileAPIView(generics.RetrieveUpdateAPIView):
         user = request.user
         profile = self.get_object()
 
-        orders = Order.objects.filter(user=user).prefetch_related(
-            'items__product_variant__product',
-            'items__addons',
-            'shipping_address'
-        ).order_by('-created_at')
+        orders = Order.objects.filter(user=user).order_by('-created_at')
+        orders_count = orders.count()
+        total_spent = orders.exclude(status='cancelled').aggregate(
+            total=Sum(Coalesce(NullIf('total_payable_amount', Value(0)), 'total_amount'))
+        )['total'] or 0
 
         favorites = FavoriteProduct.objects.filter(user=user).select_related('product').order_by('-created_at')
         reviews = ReviewPost.objects.filter(user=user).select_related('product').prefetch_related('media').order_by('-created_at')
 
-        total_spent = sum((o.total_payable_amount or o.total_amount or 0) for o in orders if o.status != 'cancelled')
         reviewed_order_ids = list(
             ReviewPost.objects.filter(user=user, order_id__isnull=False)
             .exclude(order_id='')
@@ -130,7 +134,7 @@ class ProfileAPIView(generics.RetrieveUpdateAPIView):
         return Response({
             'profile': ProfileSerializer(profile).data,
             'stats': {
-                'orders_count': orders.count(),
+                'orders_count': orders_count,
                 'favorites_count': favorites.count(),
                 'reviews_count': reviews.count(),
                 'total_spent': total_spent,
@@ -201,86 +205,3 @@ class ToggleFavoriteAPIView(APIView):
             'message': message,
             'favorites_count': total_favorites,
         }, status=status.HTTP_200_OK)
-
-
-class WriteOrderReviewAPIView(APIView):
-    """Get reviewable items for a delivered order or submit a customer review."""
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, order_id):
-        order = get_object_or_404(Order, id=order_id, user=request.user)
-        if order.status != 'delivered':
-            return Response({'detail': 'You can only review delivered orders.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        items = order.items.select_related('product_variant__product').prefetch_related('product_variant__images')
-        item_data = []
-        for item in items:
-            existing_review = ReviewPost.objects.filter(
-                user=request.user, order_item=item, post_type='review'
-            ).first()
-            product = item.product_variant.product if item.product_variant else None
-            item_data.append({
-                'order_item_id': item.id,
-                'product_id': product.id if product else None,
-                'product_name': item.product_name,
-                'reviewed': existing_review is not None,
-                'review_id': existing_review.id if existing_review else None,
-                'review_text': existing_review.review if existing_review else None,
-            })
-
-        return Response({
-            'order_id': order.order_id,
-            'items': item_data,
-        }, status=status.HTTP_200_OK)
-
-    def post(self, request, order_id):
-        order = get_object_or_404(Order, id=order_id, user=request.user)
-        if order.status != 'delivered':
-            return Response({'detail': 'You can only review delivered orders.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        order_item_id = request.data.get('order_item_id')
-        if not order_item_id:
-            return Response({'detail': 'Invalid product (order_item_id is required).'}, status=status.HTTP_400_BAD_REQUEST)
-
-        item = get_object_or_404(order.items.select_related('product_variant__product'), id=order_item_id)
-
-        if ReviewPost.objects.filter(user=request.user, order_item=item, post_type='review').exists():
-            return Response({'detail': 'You have already reviewed this product.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        review_text = (request.data.get('review') or '').strip()
-        if not review_text:
-            return Response({'detail': 'Please write your review before submitting.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        files = request.FILES.getlist('media_files') or request.FILES.getlist(f'media_files_{item.id}')
-        if len(files) > MAX_REVIEW_MEDIA_FILES:
-            return Response(
-                {'detail': f'You can upload a maximum of {MAX_REVIEW_MEDIA_FILES} media files.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        validated_files = []
-        try:
-            for f in files:
-                m_type = validate_media_file(f)
-                validated_files.append((f, m_type))
-        except ValidationError as ve:
-            return Response({'detail': f'Media file error: {ve.message}'}, status=status.HTTP_400_BAD_REQUEST)
-
-        product = item.product_variant.product if item.product_variant else None
-        review_post = ReviewPost.objects.create(
-            user=request.user,
-            product=product,
-            order_item=item,
-            user_type='customer',
-            review=review_text,
-            post_type='review',
-            order_id=str(order.order_id),
-        )
-
-        for f, media_type in validated_files:
-            ReviewMedia.objects.create(review=review_post, file=f, media_type=media_type)
-
-        return Response({
-            'message': f'Your review for {product.name if product else "this product"} has been published.',
-            'review_id': review_post.id,
-        }, status=status.HTTP_201_CREATED)

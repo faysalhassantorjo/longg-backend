@@ -24,7 +24,29 @@ class Order(BaseModel):
 
     MIN_ORDER_VALUE = Decimal('100.00')
 
-    order_id = models.CharField(max_length=20, default=generate_order_id)
+    PAYMENT_METHOD_CHOICES = (
+        ('cod', 'Cash on Delivery'),
+        ('bkash', 'bKash'),
+        ('sslcommerz', 'SSLCommerz'),
+        ('card', 'Card'),
+    )
+    PAYMENT_STATUS_CHOICES = (
+        ('unpaid', 'Unpaid'),
+        ('paid', 'Paid'),
+        ('refunded', 'Refunded'),
+        ('failed', 'Failed'),
+    )
+
+    # Allowed status transitions. Same-status saves are always permitted.
+    ALLOWED_TRANSITIONS = {
+        'pending': {'confirmed', 'processing', 'cancelled'},
+        'confirmed': {'processing', 'delivered', 'cancelled'},
+        'processing': {'delivered', 'cancelled'},
+        'delivered': {'cancelled'},
+        'cancelled': {'pending'},
+    }
+
+    order_id = models.CharField(max_length=20, default=generate_order_id, unique=True)
 
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -45,6 +67,8 @@ class Order(BaseModel):
     order_notes = models.TextField(blank=True, help_text="Customer delivery notes / instructions")
     source = models.CharField(max_length=20, default='web', help_text="Order source (web, mobile, admin)")
     coupon_code = models.CharField(max_length=50, null=True, blank=True)
+    payment_method = models.CharField(max_length=20, choices=PAYMENT_METHOD_CHOICES, default='cod')
+    payment_status = models.CharField(max_length=20, choices=PAYMENT_STATUS_CHOICES, default='unpaid')
     metadata = models.JSONField(default=dict, blank=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -109,6 +133,17 @@ class Order(BaseModel):
             self.total_amount = items_total
             self.total_payable_amount = grand_total
 
+        if self.total_payable_amount and self.total_payable_amount < self.MIN_ORDER_VALUE:
+            raise ValidationError(f"Minimum order value is {self.MIN_ORDER_VALUE} ৳")
+
+        # Validate status transitions BEFORE persisting anything.
+        if old_status and old_status != self.status:
+            allowed = self.ALLOWED_TRANSITIONS.get(old_status, set())
+            if self.status not in allowed:
+                raise ValidationError(
+                    f"Invalid order status transition: {old_status} → {self.status}."
+                )
+
         super().save(*args, **kwargs)
 
         # Audit trail tracking & stock sync
@@ -132,11 +167,10 @@ class Order(BaseModel):
             if old_status != 'cancelled' and self.status == 'cancelled':
                 for item in self.items.all():
                     if item.product_variant:
-                        if item.product_size and item.product_variant.sizes.filter(size=item.product_size, deleted_at__isnull=True).exists():
-                            s_obj = item.product_variant.sizes.filter(size=item.product_size, deleted_at__isnull=True).first()
+                        if item.product_size and item.product_variant.sizes.filter(size=item.product_size).exists():
+                            s_obj = item.product_variant.sizes.filter(size=item.product_size).first()
                             s_obj.stock += item.quantity
                             s_obj.save(update_fields=['stock', 'updated_at'])
-                            item.product_variant.sync_stock_from_sizes()
                         else:
                             item.product_variant.stock += item.quantity
                             item.product_variant.save(update_fields=['stock', 'updated_at'])
@@ -144,11 +178,10 @@ class Order(BaseModel):
             elif old_status == 'cancelled' and self.status != 'cancelled':
                 for item in self.items.all():
                     if item.product_variant:
-                        if item.product_size and item.product_variant.sizes.filter(size=item.product_size, deleted_at__isnull=True).exists():
-                            s_obj = item.product_variant.sizes.filter(size=item.product_size, deleted_at__isnull=True).first()
+                        if item.product_size and item.product_variant.sizes.filter(size=item.product_size).exists():
+                            s_obj = item.product_variant.sizes.filter(size=item.product_size).first()
                             s_obj.stock = max(0, s_obj.stock - item.quantity)
                             s_obj.save(update_fields=['stock', 'updated_at'])
-                            item.product_variant.sync_stock_from_sizes()
                         else:
                             item.product_variant.stock = max(0, item.product_variant.stock - item.quantity)
                             item.product_variant.save(update_fields=['stock', 'updated_at'])
@@ -203,7 +236,7 @@ class OrderItem(BaseModel):
     )
     product_name = models.CharField(max_length=255)
     product_price = models.DecimalField(max_digits=10, decimal_places=2)
-    product_size = models.CharField(max_length=10, null=True, blank=True)
+    product_size = models.CharField(max_length=50, null=True, blank=True)
     customization_note = models.TextField(null=True, blank=True)
     quantity = models.PositiveIntegerField(default=1)
 

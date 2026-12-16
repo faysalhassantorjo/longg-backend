@@ -8,7 +8,7 @@ class CartItemAddOnSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CartItemAddOn
-        fields = ['id', 'addon', 'addon_name', 'addon_price', 'addon_size']
+        fields = ['id', 'addon', 'addon_name', 'addon_price', 'addon_size', 'price_at_addition']
 
 
 class CartItemSerializer(serializers.ModelSerializer):
@@ -35,7 +35,7 @@ class CartSerializer(serializers.ModelSerializer):
     class Meta:
         model = Cart
         fields = [
-            'id', 'user', 'session_key', 'status', 'expires_at',
+            'id', 'user', 'status', 'expires_at',
             'total_price', 'total_items_count', 'distinct_items_count',
             'items', 'created_at'
         ]

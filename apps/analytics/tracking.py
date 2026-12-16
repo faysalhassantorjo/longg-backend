@@ -8,6 +8,7 @@ import os
 import logging
 from datetime import datetime, date
 import redis
+from django.conf import settings
 from django.utils import timezone
 
 from apps.products.models import Product
@@ -19,16 +20,25 @@ logger = logging.getLogger(__name__)
 REDIS_KEY_TTL = 60 * 60 * 24 * 3
 
 
+_redis_client = None
+
+
 def get_redis_client():
-    """Return Redis client for tracking."""
+    """Return a shared Redis client for tracking (connection-pooled)."""
+    global _redis_client
+    if not getattr(settings, "USE_REDIS", False):
+        return None
+    if _redis_client is not None:
+        return _redis_client
     try:
-        return redis.Redis(
+        _redis_client = redis.Redis(
             host=os.getenv('REDIS_HOST', 'redis'),
             port=int(os.getenv('REDIS_PORT', 6379)),
             db=int(os.getenv('REDIS_ANALYTICS_DB', 2)),
             decode_responses=True,
             socket_connect_timeout=2
         )
+        return _redis_client
     except Exception as e:
         logger.warning(f"Redis connection error: {e}")
         return None

@@ -7,6 +7,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.validators import MAX_REVIEW_MEDIA_FILES, validate_media_file
+from apps.order.models import Order
 from apps.products.models import Product
 from .models import ReviewLike, ReviewMedia, ReviewPost
 from .serializers import ReviewListSerializer
@@ -168,3 +169,86 @@ class ReviewProductSearchAPIView(generics.ListAPIView):
         if q:
             qs = qs.filter(Q(name__icontains=q) | Q(slug__icontains=q))
         return qs.order_by('name')[:30]
+
+
+class WriteOrderReviewAPIView(APIView):
+    """Get reviewable items for a delivered order or submit a customer review."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, order_id):
+        order = get_object_or_404(Order, id=order_id, user=request.user)
+        if order.status != 'delivered':
+            return Response({'detail': 'You can only review delivered orders.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        items = order.items.select_related('product_variant__product').prefetch_related('product_variant__images')
+        item_data = []
+        for item in items:
+            existing_review = ReviewPost.objects.filter(
+                user=request.user, order_item=item, post_type='review'
+            ).first()
+            product = item.product_variant.product if item.product_variant else None
+            item_data.append({
+                'order_item_id': item.id,
+                'product_id': product.id if product else None,
+                'product_name': item.product_name,
+                'reviewed': existing_review is not None,
+                'review_id': existing_review.id if existing_review else None,
+                'review_text': existing_review.review if existing_review else None,
+            })
+
+        return Response({
+            'order_id': order.order_id,
+            'items': item_data,
+        }, status=status.HTTP_200_OK)
+
+    def post(self, request, order_id):
+        order = get_object_or_404(Order, id=order_id, user=request.user)
+        if order.status != 'delivered':
+            return Response({'detail': 'You can only review delivered orders.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        order_item_id = request.data.get('order_item_id')
+        if not order_item_id:
+            return Response({'detail': 'Invalid product (order_item_id is required).'}, status=status.HTTP_400_BAD_REQUEST)
+
+        item = get_object_or_404(order.items.select_related('product_variant__product'), id=order_item_id)
+
+        if ReviewPost.objects.filter(user=request.user, order_item=item, post_type='review').exists():
+            return Response({'detail': 'You have already reviewed this product.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        review_text = (request.data.get('review') or '').strip()
+        if not review_text:
+            return Response({'detail': 'Please write your review before submitting.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        files = request.FILES.getlist('media_files') or request.FILES.getlist(f'media_files_{item.id}')
+        if len(files) > MAX_REVIEW_MEDIA_FILES:
+            return Response(
+                {'detail': f'You can upload a maximum of {MAX_REVIEW_MEDIA_FILES} media files.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        validated_files = []
+        try:
+            for f in files:
+                m_type = validate_media_file(f)
+                validated_files.append((f, m_type))
+        except ValidationError as ve:
+            return Response({'detail': f'Media file error: {ve.message}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        product = item.product_variant.product if item.product_variant else None
+        review_post = ReviewPost.objects.create(
+            user=request.user,
+            product=product,
+            order_item=item,
+            user_type='customer',
+            review=review_text,
+            post_type='review',
+            order_id=str(order.order_id),
+        )
+
+        for f, media_type in validated_files:
+            ReviewMedia.objects.create(review=review_post, file=f, media_type=media_type)
+
+        return Response({
+            'message': f'Your review for {product.name if product else "this product"} has been published.',
+            'review_id': review_post.id,
+        }, status=status.HTTP_201_CREATED)

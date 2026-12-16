@@ -16,6 +16,8 @@ _redis_pool = None
 
 def get_redis_client(db=None):
     """Return a pooled Redis client for pattern operations, or None if unavailable."""
+    if not getattr(settings, "USE_REDIS", False):
+        return None
     global _redis_pool
     cache_db = getattr(settings, "REDIS_CACHE_DB", int(os.getenv("REDIS_CACHE_DB", 3))) if db is None else db
     host = getattr(settings, "REDIS_HOST", os.getenv("REDIS_HOST", "redis"))

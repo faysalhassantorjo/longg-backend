@@ -1,4 +1,7 @@
-from django.contrib import admin
+from django import forms
+from django.contrib import admin, messages
+from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.utils.html import format_html, mark_safe
 from nested_admin import NestedStackedInline, NestedModelAdmin, NestedTabularInline
 from .models import Order, OrderItem, OrderItemAddOn, DeliveryCharge, ShippingAddress, OrderStatusHistory
@@ -83,8 +86,31 @@ class OrderStatusHistoryInline(NestedTabularInline):
 # -----------------------------------------------------------------------------
 # Level 1: Orders (Master Admin)
 # -----------------------------------------------------------------------------
+class OrderAdminForm(forms.ModelForm):
+    class Meta:
+        model = Order
+        fields = '__all__'
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.instance and self.instance.pk:
+            try:
+                old_status = Order.objects.get(pk=self.instance.pk).status
+            except Order.DoesNotExist:
+                old_status = None
+            new_status = cleaned.get('status')
+            if old_status and new_status and new_status != old_status:
+                allowed = Order.ALLOWED_TRANSITIONS.get(old_status, set())
+                if new_status not in allowed:
+                    raise forms.ValidationError(
+                        f"Invalid status transition: {old_status} → {new_status}."
+                    )
+        return cleaned
+
+
 @admin.register(Order)
 class OrderAdmin(NestedModelAdmin):
+    form = OrderAdminForm
     list_display = (
         "order_id",
         "customer_info",
@@ -158,33 +184,42 @@ class OrderAdmin(NestedModelAdmin):
 
     actions = ["mark_processing", "mark_confirmed", "mark_delivered", "mark_cancelled"]
 
-    @admin.action(description="Mark as Processing")
-    def mark_processing(self, request, queryset):
+    def _apply_status(self, request, queryset, new_status, label):
+        updated, failed = 0, 0
         for order in queryset:
             order._changed_by_user = request.user
-            order.status = "processing"
-            order.save()
+            order.status = new_status
+            try:
+                with transaction.atomic():
+                    order.save()
+                updated += 1
+            except ValidationError as e:
+                failed += 1
+                self.message_user(
+                    request,
+                    f"Order {order.order_id}: {'; '.join(e.messages)}",
+                    level=messages.ERROR,
+                )
+        if updated:
+            self.message_user(request, f"{updated} order(s) marked as {label}.", level=messages.SUCCESS)
+        if failed:
+            self.message_user(request, f"{failed} order(s) could not be updated (invalid transition).", level=messages.WARNING)
+
+    @admin.action(description="Mark as Processing")
+    def mark_processing(self, request, queryset):
+        self._apply_status(request, queryset, "processing", "processing")
 
     @admin.action(description="Mark as Confirmed")
     def mark_confirmed(self, request, queryset):
-        for order in queryset:
-            order._changed_by_user = request.user
-            order.status = "confirmed"
-            order.save()
+        self._apply_status(request, queryset, "confirmed", "confirmed")
 
     @admin.action(description="Mark as Delivered")
     def mark_delivered(self, request, queryset):
-        for order in queryset:
-            order._changed_by_user = request.user
-            order.status = "delivered"
-            order.save()
+        self._apply_status(request, queryset, "delivered", "delivered")
 
     @admin.action(description="Mark as Cancelled")
     def mark_cancelled(self, request, queryset):
-        for order in queryset:
-            order._changed_by_user = request.user
-            order.status = "cancelled"
-            order.save()
+        self._apply_status(request, queryset, "cancelled", "cancelled")
 
 
 @admin.register(OrderStatusHistory)

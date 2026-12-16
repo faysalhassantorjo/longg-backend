@@ -194,7 +194,9 @@ class ProductVariant(BaseModel):
 
     @property
     def has_sizes(self):
-        return self.sizes.filter(deleted_at__isnull=True).exists() if hasattr(self, 'sizes') else False
+        # `sizes` uses the default manager which already excludes soft-deleted rows;
+        # prefetch_related('sizes') makes this free when the relation is prefetched.
+        return self.sizes.exists() if self.pk else False
 
     @property
     def stock_status(self):
@@ -308,14 +310,11 @@ class ProductVariantSize(BaseModel):
 
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)
-        if self.variant:
-            self.variant.sync_stock_from_sizes()
+        # Stock sync is handled by the post_save/post_delete signal
+        # (update_variant_on_size_change) to avoid running it twice.
 
     def delete(self, *args, **kwargs):
-        variant = self.variant
         super().delete(*args, **kwargs)
-        if variant:
-            variant.sync_stock_from_sizes()
 
 
 class Discount(BaseModel):

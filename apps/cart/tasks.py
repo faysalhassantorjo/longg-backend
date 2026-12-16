@@ -12,19 +12,28 @@ def cleanup_expired_and_used_carts():
     Periodic task to clean up:
     1. Active carts that have expired (past expires_at date).
     2. Used carts that were completed more than 7 days ago.
+    3. Soft-deleted carts (e.g. merged guest carts) older than 7 days.
+
+    Uses hard_delete so rows (and their items via DB-level cascade) are
+    actually removed instead of piling up as soft-deleted records.
     """
     now = timezone.now()
 
-    # Delete expired active carts
     expired_qs = Cart.objects.filter(status='active', expires_at__lt=now)
     expired_count = expired_qs.count()
-    expired_qs.delete()
+    expired_qs.hard_delete()
 
-    # Delete completed/used carts older than 7 days
     seven_days_ago = now - timezone.timedelta(days=7)
     used_qs = Cart.objects.filter(status='used', updated_at__lt=seven_days_ago)
     used_count = used_qs.count()
-    used_qs.delete()
+    used_qs.hard_delete()
 
-    logger.info(f"Cart cleanup complete: {expired_count} expired carts removed, {used_count} used carts removed.")
-    return f"Removed {expired_count} expired and {used_count} used carts."
+    deleted_qs = Cart.all_objects.dead().filter(deleted_at__lt=seven_days_ago)
+    deleted_count = deleted_qs.count()
+    deleted_qs.hard_delete()
+
+    logger.info(
+        f"Cart cleanup complete: {expired_count} expired, {used_count} used, "
+        f"{deleted_count} deleted carts removed."
+    )
+    return f"Removed {expired_count} expired, {used_count} used, {deleted_count} deleted carts."

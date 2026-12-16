@@ -87,6 +87,12 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 10,
+    'DEFAULT_THROTTLE_RATES': {
+        'login': '10/min',
+        'register': '5/hour',
+        'checkout': '10/hour',
+        'cart': '60/min',
+    },
 }
 
 JAZZMIN_SETTINGS = {
@@ -131,26 +137,45 @@ REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
 REDIS_CACHE_DB = int(os.getenv("REDIS_CACHE_DB", 3))
 
-CACHES = {
-    "default": {
-        "BACKEND": "django.core.cache.backends.redis.RedisCache",
-        "LOCATION": f"redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_CACHE_DB}",
-        "TIMEOUT": 60 * 20,
-        "OPTIONS": {
-            "socket_connect_timeout": 2,
-            "socket_timeout": 2,
+# Redis-backed services (cache, channel layer, celery broker, analytics)
+# are opt-in. Set USE_REDIS=true once Redis is available (e.g. Docker).
+USE_REDIS = os.getenv("USE_REDIS", "").lower() in ("true", "1", "yes")
+
+if USE_REDIS:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": f"redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_CACHE_DB}",
+            "TIMEOUT": 60 * 20,
+            "OPTIONS": {
+                "socket_connect_timeout": 2,
+                "socket_timeout": 2,
+            },
+        }
+    }
+
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "CONFIG": {
+                "hosts": [(REDIS_HOST, REDIS_PORT)],
+            },
         },
     }
-}
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "longg-fashion",
+            "TIMEOUT": 60 * 20,
+        }
+    }
 
-CHANNEL_LAYERS = {
-    "default": {
-        "BACKEND": "channels_redis.core.RedisChannelLayer",
-        "CONFIG": {
-            "hosts": [(REDIS_HOST, REDIS_PORT)],
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels.layers.InMemoryChannelLayer",
         },
-    },
-}
+    }
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
@@ -211,6 +236,8 @@ SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
 
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", f"redis://{REDIS_HOST}:{REDIS_PORT}/0")
 CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", f"redis://{REDIS_HOST}:{REDIS_PORT}/0")
+# Run tasks eagerly (synchronously) when Redis/broker infra is not available yet.
+CELERY_TASK_ALWAYS_EAGER = os.getenv("CELERY_TASK_ALWAYS_EAGER", "true" if not USE_REDIS else "false").lower() in ("true", "1", "yes")
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
@@ -225,5 +252,9 @@ CELERY_BEAT_SCHEDULE = {
     "sync-daily-analytics": {
         "task": "apps.analytics.tasks.sync_analytics_daily_task",
         "schedule": crontab(hour=0, minute=0),
+    },
+    "cleanup-carts-daily": {
+        "task": "apps.cart.tasks.cleanup_expired_and_used_carts",
+        "schedule": crontab(hour=3, minute=0),
     },
 }

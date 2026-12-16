@@ -3,6 +3,8 @@ from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.analytics.tracking import track_cart_event
+from apps.core.throttling import ResilientScopedRateThrottle
 from apps.products.models import AddOn, ProductVariant
 from .models import Cart, CartItem, CartItemAddOn
 from .serializers import CartItemSerializer, CartSerializer
@@ -33,14 +35,16 @@ class CreateCartAPIView(generics.CreateAPIView):
 
 class AddItemToCartAPIView(APIView):
     """Add an item (with optional add-ons) to the active cart with stock and quantity validation."""
+    throttle_classes = [ResilientScopedRateThrottle]
+    throttle_scope = 'cart'
 
     def post(self, request, *args, **kwargs):
         cart = Cart.get_active_cart(request)
 
         variant_id = request.data.get('product_variant') or request.data.get('variant_id')
         quantity = request.data.get('quantity', 1)
-        selected_size = request.data.get('selected_size') or request.data.get('size')
-        customization_note = request.data.get('customization_note', '')
+        selected_size = (request.data.get('selected_size') or request.data.get('size') or '').strip()
+        customization_note = (request.data.get('customization_note') or '').strip()
         addons_payload = request.data.get('addons', [])
 
         if not variant_id:
@@ -67,7 +71,7 @@ class AddItemToCartAPIView(APIView):
         if variant.has_sizes:
             if not selected_size:
                 return Response({'error': 'Please select a size'}, status=status.HTTP_400_BAD_REQUEST)
-            variant_size = variant.sizes.filter(size=selected_size, deleted_at__isnull=True).first()
+            variant_size = variant.sizes.filter(size=selected_size).first()
             if not variant_size:
                 return Response({'error': f'Size "{selected_size}" is not available for this variant'}, status=status.HTTP_400_BAD_REQUEST)
             if variant_size.stock == 0:
@@ -98,7 +102,7 @@ class AddItemToCartAPIView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
             if variant.has_sizes:
-                variant_size = variant.sizes.filter(size=selected_size, deleted_at__isnull=True).first()
+                variant_size = variant.sizes.filter(size=selected_size).first()
                 available_stock = variant_size.stock if variant_size else 0
                 if available_stock < new_qty:
                     return Response(
@@ -125,6 +129,7 @@ class AddItemToCartAPIView(APIView):
             )
 
             # Support addons as list of IDs or list of {addon_id, addon_size}
+            seen_addon_keys = set()
             if isinstance(addons_payload, list):
                 for entry in addons_payload:
                     if isinstance(entry, dict):
@@ -133,18 +138,22 @@ class AddItemToCartAPIView(APIView):
                     else:
                         addon_id = entry
                         addon_size = request.data.get(f'addon_size_{addon_id}')
+                    addon_key = (addon_id, addon_size or '')
+                    if addon_key in seen_addon_keys:
+                        continue
+                    seen_addon_keys.add(addon_key)
                     try:
                         addon = AddOn.objects.get(id=addon_id, is_active=True)
                         CartItemAddOn.objects.create(
                             cart_item=item,
                             addon=addon,
                             addon_size=addon_size,
+                            price_at_addition=addon.price,
                         )
                     except (AddOn.DoesNotExist, ValueError, TypeError):
                         continue
 
         try:
-            from apps.analytics.tracking import track_cart_event
             track_cart_event(request, cart, 'add', variant, quantity)
         except Exception as e:
             logger.warning(f"Analytics tracking error in API: {e}")
@@ -162,7 +171,9 @@ class CartItemDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
 
     def get_queryset(self):
         cart = Cart.get_active_cart(self.request)
-        return CartItem.objects.filter(cart=cart).select_related('product_variant__product').prefetch_related('cart_item_addons__addon')
+        return CartItem.objects.filter(cart=cart).select_related(
+            'product_variant__product', 'product_variant__product__discount'
+        ).prefetch_related('cart_item_addons__addon', 'product_variant__sizes')
 
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -183,7 +194,7 @@ class CartItemDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
         variant = instance.product_variant
         if variant:
             if variant.has_sizes:
-                size_obj = variant.sizes.filter(size=instance.selected_size, deleted_at__isnull=True).first()
+                size_obj = variant.sizes.filter(size=instance.selected_size).first()
                 if not size_obj or size_obj.stock < quantity:
                     avail = size_obj.stock if size_obj else 0
                     return Response({'error': f'Only {avail} items available in stock for size {instance.selected_size}'}, status=status.HTTP_400_BAD_REQUEST)
@@ -194,7 +205,6 @@ class CartItemDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
         instance.save(update_fields=['quantity', 'updated_at'])
 
         try:
-            from apps.analytics.tracking import track_cart_event
             track_cart_event(request, instance.cart, 'update', variant, quantity)
         except Exception as e:
             logger.warning(f"Failed to track cart update: {e}")
@@ -206,7 +216,6 @@ class CartItemDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
 
     def perform_destroy(self, instance):
         try:
-            from apps.analytics.tracking import track_cart_event
             track_cart_event(self.request, instance.cart, 'remove', instance.product_variant, instance.quantity)
         except Exception as e:
             logger.warning(f"Failed to track cart remove: {e}")
@@ -220,7 +229,6 @@ class CartClearAPIView(APIView):
         cart = Cart.get_active_cart(request)
         cart.items.all().delete()
         try:
-            from apps.analytics.tracking import track_cart_event
             track_cart_event(request, cart, 'clear', None, 0)
         except Exception as e:
             logger.warning(f"Failed to track cart clear: {e}")

@@ -1,15 +1,18 @@
 import logging
 from decimal import Decimal
-from django.db import transaction
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.utils import timezone
 from django.http import Http404
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.cart.models import Cart
+from apps.core.throttling import ResilientScopedRateThrottle
 from apps.cart.serializers import CartSerializer
-from apps.products.models import ProductVariant
+from apps.products.models import ProductVariant, ProductVariantSize
 from .models import DeliveryCharge, Order, OrderItem, OrderItemAddOn, ShippingAddress
 from .serializers import (
     CheckoutInputSerializer,
@@ -19,6 +22,11 @@ from .serializers import (
 from .tasks import send_notification_discord, send_order_confirmation_email_task
 
 logger = logging.getLogger(__name__)
+
+FALLBACK_DELIVERY_CHARGES = {
+    'inside_dhaka': Decimal('80.00'),
+    'outside_dhaka': Decimal('120.00'),
+}
 
 
 class DeliveryChargeListAPIView(generics.ListAPIView):
@@ -42,30 +50,34 @@ class CheckoutSummaryAPIView(APIView):
 class CheckoutAPIView(APIView):
     """
     Process order creation from the active cart with transaction safety,
-    row locking, stock & price integrity checks, and async notifications.
+    row locking (cart + variants + size rows), stock & price integrity
+    checks, and async notifications.
     """
+    throttle_classes = [ResilientScopedRateThrottle]
+    throttle_scope = 'checkout'
+
+    def _get_locked_cart(self, request, session_key):
+        """Fetch the active cart with a row lock so concurrent checkouts serialize."""
+        qs = Cart.objects.select_for_update().prefetch_related(
+            'items__product_variant__product',
+            'items__cart_item_addons__addon',
+        )
+        if request.user.is_authenticated:
+            cart = qs.filter(user=request.user, status='active').first()
+        else:
+            cart = qs.filter(session_key=session_key, status='active').first()
+
+        # Retire expired carts so they can't be checked out.
+        if cart and cart.is_expired():
+            cart.status = 'expired'
+            cart.save(update_fields=['status', 'updated_at'])
+            cart = None
+        return cart
 
     def post(self, request):
         if not request.session.session_key:
             request.session.create()
         session_key = request.session.session_key
-
-        if request.user.is_authenticated:
-            cart = Cart.objects.prefetch_related(
-                'items__product_variant__product',
-                'items__cart_item_addons__addon'
-            ).filter(user=request.user, status='active').first()
-        else:
-            cart = Cart.objects.prefetch_related(
-                'items__product_variant__product',
-                'items__cart_item_addons__addon'
-            ).filter(session_key=session_key, status='active').first()
-
-        if not cart or not cart.items.exists():
-            return Response(
-                {'status': 'error', 'message': 'Your cart is empty. Please add items to checkout.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
 
         serializer = CheckoutInputSerializer(data=request.data)
         if not serializer.is_valid():
@@ -88,16 +100,29 @@ class CheckoutAPIView(APIView):
             is_dhaka_city = upazila.lower() == 'dhaka city' or district.lower() == 'dhaka city'
 
         location = 'inside_dhaka' if is_dhaka_city else 'outside_dhaka'
-        shipping_charge = Decimal('80.00') if is_dhaka_city else Decimal('120.00')
 
         try:
             with transaction.atomic():
-                variant_ids = [item.product_variant_id for item in cart.items.all() if item.product_variant_id]
+                cart = self._get_locked_cart(request, session_key)
+
+                if not cart or not cart.items.exists():
+                    return Response(
+                        {'status': 'error', 'message': 'Your cart is empty. Please add items to checkout.'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+                cart_items = list(cart.items.all())
+
+                variant_ids = [item.product_variant_id for item in cart_items if item.product_variant_id]
                 variants = {
-                    v.id: v for v in ProductVariant.objects.select_for_update().select_related('product').filter(id__in=variant_ids)
+                    v.id: v for v in ProductVariant.objects.select_for_update()
+                    .select_related('product__discount')
+                    .prefetch_related('sizes')
+                    .filter(id__in=variant_ids)
                 }
 
-                for item in cart.items.all():
+                size_rows = {}
+                for item in cart_items:
                     variant = variants.get(item.product_variant_id)
                     if not variant:
                         return Response(
@@ -117,7 +142,9 @@ class CheckoutAPIView(APIView):
                                 {'status': 'error', 'message': f'Please select a size for {variant.product.name} ({variant.variant_type}).'},
                                 status=status.HTTP_400_BAD_REQUEST
                             )
-                        size_obj = variant.sizes.filter(size=item.selected_size, deleted_at__isnull=True).first()
+                        size_obj = ProductVariantSize.objects.select_for_update().filter(
+                            variant=variant, size=item.selected_size
+                        ).first()
                         if not size_obj:
                             return Response(
                                 {'status': 'error', 'message': f'Size {item.selected_size} for {variant.product.name} is no longer available.'},
@@ -128,6 +155,7 @@ class CheckoutAPIView(APIView):
                                 {'status': 'error', 'message': f'Insufficient stock for {variant.product.name} ({variant.variant_type} - Size {item.selected_size}). Available: {size_obj.stock}, Requested: {item.quantity}'},
                                 status=status.HTTP_400_BAD_REQUEST
                             )
+                        size_rows[item.id] = size_obj
                     else:
                         if variant.stock < item.quantity:
                             return Response(
@@ -142,25 +170,43 @@ class CheckoutAPIView(APIView):
                                 status=status.HTTP_400_BAD_REQUEST
                             )
 
+                    for cart_addon in item.cart_item_addons.all():
+                        if cart_addon.price_at_addition is not None:
+                            if abs(cart_addon.addon.price - cart_addon.price_at_addition) > Decimal('0.01'):
+                                return Response(
+                                    {'status': 'error', 'message': f'Add-on price changed for {cart_addon.addon.name}. Please refresh your cart.'},
+                                    status=status.HTTP_400_BAD_REQUEST
+                                )
+
+                # Resolve delivery charge from the DeliveryCharge table so admin
+                # edits take effect; fall back to defaults if the zone is missing.
+                delivery_charge_obj = DeliveryCharge.objects.filter(location=location).first()
+                shipping_charge = (
+                    delivery_charge_obj.charge
+                    if delivery_charge_obj
+                    else FALLBACK_DELIVERY_CHARGES[location]
+                )
+
                 instructions = (data.get('instructions') or '').strip()
                 order = Order.objects.create(
                     user=request.user if request.user.is_authenticated else None,
                     session_key=session_key if not request.user.is_authenticated else None,
                     status='pending',
                     source='web',
+                    payment_method=data.get('payment_method', 'cod'),
                     order_notes=instructions,
                     created_by=request.user if request.user.is_authenticated else None
                 )
 
-                for item in cart.items.all():
+                for item in cart_items:
                     variant = variants[item.product_variant_id]
                     order_item = OrderItem.objects.create(
                         order=order,
                         product_variant=variant,
                         product_name=variant.product.name,
                         product_price=variant.price,
-                        product_size=item.selected_size,
-                        customization_note=item.customization_note,
+                        product_size=item.selected_size or None,
+                        customization_note=item.customization_note or None,
                         quantity=item.quantity,
                     )
 
@@ -169,7 +215,11 @@ class CheckoutAPIView(APIView):
                             order_item=order_item,
                             addon=cart_addon.addon,
                             addon_name=cart_addon.addon.name,
-                            addon_price=cart_addon.addon.price,
+                            addon_price=(
+                                cart_addon.price_at_addition
+                                if cart_addon.price_at_addition is not None
+                                else cart_addon.addon.price
+                            ),
                             addon_size=cart_addon.addon_size,
                         )
 
@@ -195,17 +245,37 @@ class CheckoutAPIView(APIView):
                 order.total_payable_amount = grand_total
                 order.save(update_fields=['total_amount', 'total_payable_amount', 'updated_at'])
 
-                for item in order.items.all():
-                    if item.product_variant_id and item.product_variant_id in variants:
-                        v = variants[item.product_variant_id]
-                        if item.product_size and v.sizes.filter(size=item.product_size, deleted_at__isnull=True).exists():
-                            s_obj = v.sizes.select_for_update().filter(size=item.product_size, deleted_at__isnull=True).first()
-                            s_obj.stock = max(0, s_obj.stock - item.quantity)
-                            s_obj.save(update_fields=['stock', 'updated_at'])
-                            v.sync_stock_from_sizes()
-                        else:
-                            v.stock = max(0, v.stock - item.quantity)
-                            v.save(update_fields=['stock', 'updated_at'])
+                # Stock was validated above while rows were locked; deduct now.
+                # Use queryset updates to avoid per-item signal storms
+                # (price-history checks, in_stock flag, cache invalidation);
+                # those side effects are applied once per product below.
+                affected_products = {}
+                for item in cart_items:
+                    variant = variants[item.product_variant_id]
+                    size_obj = size_rows.get(item.id)
+                    if size_obj is not None:
+                        ProductVariantSize.objects.filter(pk=size_obj.pk).update(
+                            stock=size_obj.stock - item.quantity, updated_at=timezone.now()
+                        )
+                        variant.sync_stock_from_sizes()
+                    else:
+                        ProductVariant.objects.filter(pk=variant.pk).update(
+                            stock=variant.stock - item.quantity, updated_at=timezone.now()
+                        )
+                    if variant.product_id not in affected_products:
+                        affected_products[variant.product_id] = variant.product
+
+                for product in affected_products.values():
+                    product.update_in_stock_flag()
+                    try:
+                        from apps.core.cache import invalidate_storefront_cache
+                        invalidate_storefront_cache(
+                            product_slug=product.slug,
+                            category_id=product.category_id,
+                            collection_id=product.collection_id,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Storefront cache invalidation failed for product {product.pk}: {e}")
 
                 cart.status = 'used'
                 cart.save(update_fields=['status', 'updated_at'])
@@ -235,6 +305,17 @@ class CheckoutAPIView(APIView):
 
         except ValueError as ve:
             return Response({'status': 'error', 'message': str(ve)}, status=status.HTTP_400_BAD_REQUEST)
+        except ValidationError as ve:
+            return Response(
+                {'status': 'error', 'message': '; '.join(ve.messages) if hasattr(ve, 'messages') else str(ve)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        except IntegrityError:
+            logger.warning("Checkout integrity error (likely duplicate order/cart race).")
+            return Response(
+                {'status': 'error', 'message': 'Could not process your order. Please try again.'},
+                status=status.HTTP_409_CONFLICT
+            )
         except Exception as e:
             logger.error(f"Checkout Error: {str(e)}", exc_info=True)
             return Response(
@@ -255,7 +336,11 @@ class UserOrderListAPIView(generics.ListAPIView):
 
 
 class OrderDetailAPIView(generics.RetrieveAPIView):
-    """Retrieve order details by order_id or uuid."""
+    """
+    Retrieve order details by order_id or uuid.
+    Access is restricted to the ordering user or the guest session that
+    placed the order — order IDs alone do not grant access.
+    """
     serializer_class = OrderSerializer
 
     def get_object(self):
@@ -268,5 +353,13 @@ class OrderDetailAPIView(generics.RetrieveAPIView):
             except Exception:
                 order = None
         if not order:
+            raise Http404("Order not found")
+
+        user = self.request.user
+        session_key = self.request.session.session_key
+        is_owner = user.is_authenticated and order.user_id == user.id
+        is_guest_owner = bool(session_key) and order.session_key == session_key
+
+        if not (is_owner or is_guest_owner):
             raise Http404("Order not found")
         return order

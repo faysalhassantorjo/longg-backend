@@ -33,6 +33,9 @@ class CheckoutInputSerializer(serializers.Serializer):
     area = serializers.CharField()
     instructions = serializers.CharField(required=False, allow_blank=True, allow_null=True, default='')
     delivery_zone = serializers.CharField(required=False, allow_blank=True, default='')
+    payment_method = serializers.ChoiceField(
+        choices=Order.PAYMENT_METHOD_CHOICES, default='cod', required=False
+    )
 
     def validate_name(self, value):
         value = value.strip()
@@ -103,5 +106,6 @@ class OrderSerializer(serializers.ModelSerializer):
             'id', 'uuid', 'order_id', 'user', 'status',
             'total_amount', 'total_payable_amount', 'order_total', 'total_payable',
             'items_count', 'notes', 'order_notes', 'source', 'coupon_code',
+            'payment_method', 'payment_status',
             'shipping_address', 'items', 'status_history', 'created_at', 'updated_at'
         ]

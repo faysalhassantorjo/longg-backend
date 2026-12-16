@@ -1,4 +1,5 @@
 from django.urls import path
+from apps.review.views import WriteOrderReviewAPIView
 from .views import (
     LoginAPIView,
     RegisterAPIView,
@@ -6,7 +7,6 @@ from .views import (
     ProfileAPIView,
     FavoriteListAPIView,
     ToggleFavoriteAPIView,
-    WriteOrderReviewAPIView,
 )
 
 urlpatterns = [

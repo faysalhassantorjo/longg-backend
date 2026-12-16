@@ -36,20 +36,24 @@ LAST_7_DAYS_CACHE_TTL = 60 * 5  # 5 minutes
 ANALYTICS_CACHE_TTL = 60 * 5  # 5 minutes
 REVENUE_STATUSES = ["confirmed", "processing", "delivered"]
 
-# Initialize Redis client with connection pooling
-try:
-    redis_pool = redis.ConnectionPool(
-        host=os.getenv("REDIS_HOST", "redis"),
-        port=int(os.getenv("REDIS_PORT", 6379)),
-        db=int(os.getenv("REDIS_CACHE_DB", 3)),
-        socket_connect_timeout=2,
-        socket_timeout=2,
-        max_connections=20,
-        decode_responses=True
-    )
-    redis_client = redis.Redis(connection_pool=redis_pool)
-except Exception as e:
-    logger.warning(f"Redis connection failed: {e}")
+# Initialize Redis client with connection pooling (only when Redis is enabled)
+USE_REDIS = os.getenv("USE_REDIS", "").lower() in ("true", "1", "yes")
+if USE_REDIS:
+    try:
+        redis_pool = redis.ConnectionPool(
+            host=os.getenv("REDIS_HOST", "redis"),
+            port=int(os.getenv("REDIS_PORT", 6379)),
+            db=int(os.getenv("REDIS_CACHE_DB", 3)),
+            socket_connect_timeout=2,
+            socket_timeout=2,
+            max_connections=20,
+            decode_responses=True
+        )
+        redis_client = redis.Redis(connection_pool=redis_pool)
+    except Exception as e:
+        logger.warning(f"Redis connection failed: {e}")
+        redis_client = None
+else:
     redis_client = None
 
 

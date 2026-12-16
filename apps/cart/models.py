@@ -80,10 +80,11 @@ class Cart(BaseModel):
         if guest_cart.id == user_cart.id:
             return user_cart
 
-        # Move items from guest cart to user cart using bulk operations
-        user_items = list(user_cart.items.all())
+        # Move items from guest cart to user cart using bulk operations.
+        # Merge key ignores NULL vs '' differences by normalizing to ''.
+        user_items = list(user_cart.items.prefetch_related('cart_item_addons').all())
         user_item_map = {
-            (ui.product_variant_id, ui.selected_size, ui.customization_note): ui
+            (ui.product_variant_id, ui.selected_size or '', ui.customization_note or ''): ui
             for ui in user_items
         }
 
@@ -91,15 +92,32 @@ class Cart(BaseModel):
         items_to_move = []
         guest_item_ids_to_delete = []
 
-        for item in guest_cart.items.select_related('product_variant').all():
-            key = (item.product_variant_id, item.selected_size, item.customization_note)
+        for item in guest_cart.items.select_related('product_variant').prefetch_related('cart_item_addons').all():
+            key = (item.product_variant_id, item.selected_size or '', item.customization_note or '')
             existing = user_item_map.get(key)
             if existing:
-                existing.quantity = min(existing.quantity + item.quantity, 10)
-                items_to_update.append(existing)
+                new_qty = min(existing.quantity + item.quantity, 10)
+                if new_qty != existing.quantity:
+                    existing.quantity = new_qty
+                    items_to_update.append(existing)
+                # Merge add-ons: move guest add-ons the user doesn't already have,
+                # hard-delete exact duplicates so no orphan rows remain.
+                existing_addon_keys = {
+                    (a.addon_id, a.addon_size or '') for a in existing.cart_item_addons.all()
+                }
+                for guest_addon in item.cart_item_addons.all():
+                    addon_key = (guest_addon.addon_id, guest_addon.addon_size or '')
+                    if addon_key in existing_addon_keys:
+                        guest_addon.hard_delete()
+                    else:
+                        guest_addon.cart_item = existing
+                        guest_addon.save(update_fields=['cart_item', 'updated_at'])
+                        existing_addon_keys.add(addon_key)
                 guest_item_ids_to_delete.append(item.id)
             else:
                 item.cart = user_cart
+                item.selected_size = item.selected_size or ''
+                item.customization_note = item.customization_note or ''
                 items_to_move.append(item)
                 user_item_map[key] = item
 
@@ -110,7 +128,9 @@ class Cart(BaseModel):
             CartItem.objects.bulk_update(items_to_update, ['quantity', 'updated_at'])
 
         if items_to_move:
-            CartItem.objects.bulk_update(items_to_move, ['cart', 'updated_at'])
+            CartItem.objects.bulk_update(
+                items_to_move, ['cart', 'selected_size', 'customization_note', 'updated_at']
+            )
 
         # Delete empty guest cart
         guest_cart.delete()
@@ -134,6 +154,15 @@ class Cart(BaseModel):
         else:
             cart = cls.objects.filter(session_key=session_key, status='active').order_by('-created_at').first()
             if not cart:
+                cart = cls.objects.create(session_key=session_key, status='active')
+
+        # An expired cart must not be served as active; retire it and start fresh.
+        if cart.is_expired():
+            cart.status = 'expired'
+            cart.save(update_fields=['status', 'updated_at'])
+            if request.user.is_authenticated:
+                cart = cls.objects.create(user=request.user, status='active')
+            else:
                 cart = cls.objects.create(session_key=session_key, status='active')
         return cart
 
@@ -188,9 +217,9 @@ class CartItem(BaseModel):
         null=True,
         blank=True
     )
-    selected_size = models.CharField(max_length=20, null=True, blank=True)
+    selected_size = models.CharField(max_length=20, null=True, blank=True, default='')
     quantity = models.PositiveIntegerField(default=1, validators=[MinValueValidator(1)])
-    customization_note = models.TextField(null=True, blank=True)
+    customization_note = models.TextField(null=True, blank=True, default='')
     unit_price_at_addition = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
 
     addons = models.ManyToManyField(AddOn, through='CartItemAddOn', blank=True)
@@ -199,6 +228,15 @@ class CartItem(BaseModel):
         ordering = ['-id']
         indexes = [
             models.Index(fields=['cart', 'product_variant']),
+        ]
+        constraints = [
+            # Prevents duplicate cart lines for the same variant/size/note.
+            # NULLs are distinct in SQL unique indexes, so code paths normalize
+            # selected_size/customization_note to '' before saving.
+            models.UniqueConstraint(
+                fields=['cart', 'product_variant', 'selected_size', 'customization_note'],
+                name='uniq_cart_item_line',
+            ),
         ]
 
     def __str__(self):
@@ -237,6 +275,10 @@ class CartItemAddOn(BaseModel):
     )
     addon = models.ForeignKey(AddOn, on_delete=models.CASCADE)
     addon_size = models.CharField(max_length=20, null=True, blank=True)
+    price_at_addition = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="Add-on price snapshot taken when added to the cart."
+    )
 
     def __str__(self):
         return f"{self.addon.name} for {self.cart_item}"

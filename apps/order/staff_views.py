@@ -1,14 +1,17 @@
+"""Staff-facing order management endpoints (used by the dashboard app)."""
+
+from django.core.exceptions import ValidationError
 from django.db.models import Case, IntegerField, Q, Value, When
 from django.http import Http404
 from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.order.models import Order
-from apps.order.serializers import OrderSerializer
-from .permissions import IsStaffUser
-from .serializers import OrderStatusUpdateSerializer
-from .services import invalidate_dashboard_cache
+from apps.dashboard.permissions import IsStaffUser
+from apps.dashboard.serializers import OrderStatusUpdateSerializer
+from apps.dashboard.services import invalidate_dashboard_cache
+from .models import Order
+from .serializers import OrderSerializer
 
 
 class DashboardOrderListAPIView(generics.ListAPIView):
@@ -80,7 +83,13 @@ class DashboardOrderStatusUpdateAPIView(APIView):
 
         order._changed_by_user = request.user
         order.status = serializer.validated_data['status']
-        order.save()
+        try:
+            order.save()
+        except ValidationError as e:
+            return Response(
+                {'status': 'error', 'message': '; '.join(e.messages)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
         invalidate_dashboard_cache()
 
         return Response({
