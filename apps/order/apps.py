@@ -1,0 +1,8 @@
+from django.apps import AppConfig
+
+
+class OrderConfig(AppConfig):
+    name = 'apps.order'
+
+    def ready(self):
+        import apps.order.signals  # noqa: F401
